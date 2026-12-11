@@ -61,7 +61,8 @@ val HOOKS = listOf(
 
 @Composable
 fun App() {
-    val store = remember { Store(LocalContext.current) }
+    val ctx = LocalContext.current
+    val store = remember { Store(ctx) }
     var tab by remember { mutableIntStateOf(0) }
     var hook by remember { mutableStateOf(store.get("hook")) }
     var mid by remember { mutableStateOf(store.get("mid")) }
