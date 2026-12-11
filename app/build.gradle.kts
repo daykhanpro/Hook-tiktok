@@ -44,4 +44,10 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.06.01"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
+    val camx = "1.4.2"
+    implementation("androidx.camera:camera-core:$camx")
+    implementation("androidx.camera:camera-camera2:$camx")
+    implementation("androidx.camera:camera-lifecycle:$camx")
+    implementation("androidx.camera:camera-video:$camx")
+    implementation("androidx.camera:camera-view:$camx")
 }
