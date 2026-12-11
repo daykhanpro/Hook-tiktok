@@ -1,10 +1,29 @@
 package tm.creator.studio
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
+import android.provider.MediaStore
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -23,8 +42,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,20 +152,90 @@ fun ScriptTab(
     }
 }
 
+@SuppressLint("MissingPermission")
+fun startRec(ctx: Context, vc: VideoCapture<Recorder>, onDone: (String) -> Unit): Recording {
+    val name = "CS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    val cv = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+        put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/CreatorStudio")
+    }
+    val opts = MediaStoreOutputOptions.Builder(ctx.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        .setContentValues(cv).build()
+    return vc.output.prepareRecording(ctx, opts).withAudioEnabled().start(ctx.mainExecutor) { e ->
+        if (e is VideoRecordEvent.Finalize) {
+            onDone(if (e.hasError()) "Ýalňyşlyk: ${e.error}" else "✅ Wideo galereýada saklandy")
+        }
+    }
+}
+
 @Composable
 fun PrompterTab(text: String) {
+    val ctx = LocalContext.current
+    val owner = ctx as ComponentActivity
+    val view = LocalView.current
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
+
+    val perms = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+    var granted by remember { mutableStateOf(perms.all { ctx.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+        granted = r.values.all { it }
+    }
+    LaunchedEffect(Unit) { if (!granted) launcher.launch(perms) }
+
     var play by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(3f) }
-    var size by remember { mutableFloatStateOf(32f) }
-    var mirror by remember { mutableStateOf(false) }
-    val view = LocalView.current
+    var size by remember { mutableFloatStateOf(30f) }
+    var front by remember { mutableStateOf(true) }
+    var isRec by remember { mutableStateOf(false) }
+    var count by remember { mutableIntStateOf(0) }
+    var secs by remember { mutableIntStateOf(0) }
+    var msg by remember { mutableStateOf("") }
+    var vc by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    val recRef = remember { arrayOfNulls<Recording>(1) }
+    val previewView = remember { PreviewView(ctx) }
 
-    DisposableEffect(play) {
-        view.keepScreenOn = play
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
     }
+
+    DisposableEffect(granted, front) {
+        var alive = true
+        val f = ProcessCameraProvider.getInstance(ctx)
+        if (granted) {
+            f.addListener({
+                if (alive) {
+                    val provider = f.get()
+                    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                    val recorder = Recorder.Builder()
+                        .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+                        .build()
+                    val v = VideoCapture.withOutput(recorder)
+                    provider.unbindAll()
+                    provider.bindToLifecycle(
+                        owner,
+                        if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview, v
+                    )
+                    vc = v
+                }
+            }, ctx.mainExecutor)
+        }
+        onDispose {
+            alive = false
+            recRef[0]?.stop()
+            recRef[0] = null
+            if (f.isDone) f.get().unbindAll()
+        }
+    }
+
+    LaunchedEffect(isRec) {
+        secs = 0
+        while (isRec) { delay(1000); secs++ }
+    }
+
     LaunchedEffect(play, speed) {
         if (play) {
             var last = withFrameNanos { it }
@@ -154,31 +248,76 @@ fun PrompterTab(text: String) {
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
-            Text(
-                if (text.isBlank()) "Skript tabynda tekst ýaz" else text,
-                color = Color.White,
-                fontSize = size.sp,
-                lineHeight = (size * 1.4f).sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .graphicsLayer(scaleX = if (mirror) -1f else 1f)
-                    .verticalScroll(scroll)
-                    .padding(horizontal = 20.dp, vertical = 120.dp)
-            )
+    if (!granted) {
+        Column(
+            Modifier.fillMaxSize().padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Wideo ýazmak üçin kamera we mikrofon ygtyýarlygy gerek", textAlign = TextAlign.Center)
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = { launcher.launch(perms) }) { Text("Ygtyýarlyk ber") }
         }
-        Column(Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { play = !play }) { Text(if (play) "⏸ Duruz" else "▶ Başla") }
-                OutlinedButton(onClick = { play = false; scope.launch { scroll.scrollTo(0) } }) { Text("⏮ Başdan") }
-                FilterChip(selected = mirror, onClick = { mirror = !mirror }, label = { Text("Aýna") })
+    } else {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            // Kamera (wideo diňe şu ýerden ýazylýar, tekst wideo girmeýär)
+            AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+
+            Column(Modifier.fillMaxSize()) {
+                // Teleprompter tekst (diňe ekranda, wideoda ýok)
+                Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black.copy(alpha = 0.45f))) {
+                    Text(
+                        if (text.isBlank()) "Skript tabynda tekst ýaz" else text,
+                        color = Color.White,
+                        fontSize = size.sp,
+                        lineHeight = (size * 1.4f).sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(scroll)
+                            .padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 240.dp)
+                    )
+                    if (count > 0) {
+                        Text("$count", color = Color.White, fontSize = 96.sp, modifier = Modifier.align(Alignment.Center))
+                    }
+                }
+                // Dolandyryş
+                Column(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.6f)).padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = vc != null && count == 0,
+                            colors = ButtonDefaults.buttonColors(containerColor = if (isRec) Color.Red else MaterialTheme.colorScheme.primary),
+                            onClick = {
+                                val v = vc
+                                if (isRec) {
+                                    recRef[0]?.stop()
+                                    recRef[0] = null
+                                    isRec = false
+                                    play = false
+                                } else if (v != null) {
+                                    scope.launch {
+                                        msg = ""
+                                        for (i in 3 downTo 1) { count = i; delay(1000) }
+                                        count = 0
+                                        scroll.scrollTo(0)
+                                        recRef[0] = startRec(ctx, v) { msg = it }
+                                        isRec = true
+                                        play = true
+                                    }
+                                }
+                            }
+                        ) { Text(if (isRec) "⏹ Toktat ${secs}s" else "⏺ Wideo ýaz") }
+                        OutlinedButton(enabled = !isRec && count == 0, onClick = { front = !front }) { Text("🔄") }
+                        OutlinedButton(onClick = { play = !play }) { Text(if (play) "⏸" else "▶") }
+                        OutlinedButton(onClick = { play = false; scope.launch { scroll.scrollTo(0) } }) { Text("⏮") }
+                    }
+                    if (msg.isNotEmpty()) Text(msg, color = Color.White)
+                    Text("Tizlik", color = Color.White)
+                    Slider(value = speed, onValueChange = { speed = it }, valueRange = 1f..10f)
+                    Text("Harp ölçegi", color = Color.White)
+                    Slider(value = size, onValueChange = { size = it }, valueRange = 20f..60f)
+                }
             }
-            Text("Tizlik")
-            Slider(value = speed, onValueChange = { speed = it }, valueRange = 1f..10f)
-            Text("Harp ölçegi")
-            Slider(value = size, onValueChange = { size = it }, valueRange = 20f..60f)
         }
     }
 }
